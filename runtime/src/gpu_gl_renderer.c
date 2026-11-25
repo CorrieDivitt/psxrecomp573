@@ -8783,6 +8783,9 @@ int psx_mod_openxr_enable(int enabled) {
 void psx_mod_openxr_recenter(void) {
     GL_RT_SYNC("openxr_recenter"); psx_openxr_recenter(); }
 void psx_mod_openxr_render_scale(float scale){psx_openxr_set_render_scale(scale);}
+int psx_mod_openxr_refresh_rates(float *out,int max){return psx_openxr_refresh_rates(out,max);}
+float psx_mod_openxr_refresh_rate(void){return psx_openxr_refresh_rate();}
+void psx_mod_openxr_request_refresh_rate(float hz){psx_openxr_request_refresh_rate(hz);}
 int psx_mod_openxr_quad(double distance,double width,double height) {
     GL_RT_SYNC("openxr_quad");
     if(s_pass_active)return 0;

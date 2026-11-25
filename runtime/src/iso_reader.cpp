@@ -610,9 +610,15 @@ bool ISOReader::ReadSector(uint32_t lba, uint8_t* buffer) {
         uint8_t raw[RAW_SECTOR_SIZE];
         CHDTrackMode mode;
         if (!read_chd_raw(*chd_, lba, raw, &mode)) return false;
-        const size_t offset =
-            (mode == CHDTrackMode::Mode1 ||
-             mode == CHDTrackMode::Mode1Raw) ? 16 : RAW_DATA_OFFSET;
+        // Where the 2048 bytes of user data sit in a CHD frame depends on how
+        // the track was stored (MAME's cdrom track types): cooked MODE1 and
+        // MODE2_FORM1 frames are the user data itself, MODE2 / MODE2_FORM_MIX
+        // frames start at the 8-byte subheader, and only the _RAW types carry
+        // the sync and header (Punch Mania 2's a09jaa02 is a cooked MODE1 disc).
+        size_t offset = RAW_DATA_OFFSET;                  // MODE2_RAW
+        if (mode == CHDTrackMode::Mode1 || mode == CHDTrackMode::Mode2Form1) offset = 0;
+        else if (mode == CHDTrackMode::Mode1Raw) offset = 16;
+        else if (mode == CHDTrackMode::Mode2 || mode == CHDTrackMode::Mode2FormMix) offset = 8;
         std::memcpy(buffer, raw + offset, SECTOR_SIZE);
         return true;
     }

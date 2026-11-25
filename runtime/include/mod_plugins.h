@@ -974,6 +974,13 @@ int psx_mod_openxr_quad(double distance_m, double width_m, double height_m);
  * (0.5..1, per side) of each eye image from the next frame on; the scene
  * callback's width/height are the scaled size. */
 void psx_mod_openxr_render_scale(float scale);
+/* The headset display's refresh rates (XR_FB_display_refresh_rate, Quest;
+ * none elsewhere): up to `max` into out, the count returned; the rate it
+ * runs at now (0 unknown); and a request for one of them (applied at the
+ * next XR frame). */
+int psx_mod_openxr_refresh_rates(float *out, int max);
+float psx_mod_openxr_refresh_rate(void);
+void psx_mod_openxr_request_refresh_rate(float hz);
 /* Additive, frame-local LOCAL-space surface. Called between XR begin/end and
  * outside guest replay. Pixels are tightly packed bottom-to-top sRGB RGBA8,
  * straight alpha, copied synchronously; caller retains ownership. IDs 0..1.

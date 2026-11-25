@@ -190,6 +190,11 @@ static int s_aim_on;                      /* XR_FB_hand_tracking_aim enabled (Me
 static int s_ds_on;                       /* XR_EXT_hand_tracking_data_source: bare hands only */
 static int s_sim_on;                      /* XR_META_simultaneous_hands_and_controllers enabled */
 static int s_sim_started;
+static int s_rr_on;                       /* XR_FB_display_refresh_rate enabled */
+static int s_perf_on;                     /* XR_EXT_performance_settings enabled */
+static float s_rr_list[8];static int s_rr_n;
+static volatile float s_rr_now,s_rr_want,s_rr_asked;
+static PFN_xrRequestDisplayRefreshRateFB s_rr_request;
 static XrHandTrackerEXT s_ht[2];
 static PFN_xrLocateHandJointsEXT s_ht_locate;
 static PFN_xrDestroyHandTrackerEXT s_ht_destroy;
@@ -399,6 +404,8 @@ static int initialize(void) {
             if(!strcmp(ext[i].extensionName,XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME))fov_have|=32;
             if(!strcmp(ext[i].extensionName,XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME))fov_have|=64;
             if(!strcmp(ext[i].extensionName,XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME))fov_have|=128;
+            if(!strcmp(ext[i].extensionName,XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME))fov_have|=256;
+            if(!strcmp(ext[i].extensionName,XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME))fov_have|=512;
 #endif
         }
     free(ext);
@@ -410,7 +417,7 @@ static int initialize(void) {
     s_fov_on=(fov_have&7)==7 && s_fov_level>0;
     /* PSX_XR_HAND_TRACKING=0 leaves hand tracking alone. */
     {const char *e=getenv("PSX_XR_HAND_TRACKING");s_ht_on=(fov_have&8) && !(e&&*e=='0');}
-    const char *extensions_all[12];uint32_t extensions_n=0;
+    const char *extensions_all[16];uint32_t extensions_n=0;
     extensions_all[extensions_n++]=PSX_XR_GL_EXTENSION;
     extensions_all[extensions_n++]=XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME;
     if(s_fov_on) {
@@ -431,6 +438,11 @@ static int initialize(void) {
     s_ds_on=s_ht_on && (fov_have&64);
     if(s_ds_on)extensions_all[extensions_n++]=XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME;
     if(s_sim_on)extensions_all[extensions_n++]=XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME;
+    s_rr_on=(fov_have&256)!=0;
+    if(s_rr_on)extensions_all[extensions_n++]=XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
+    /* PSX_XR_PERF: high (default: CPU and GPU sustained high), boost, or default (ask nothing). */
+    {const char *e=getenv("PSX_XR_PERF");s_perf_on=(fov_have&512) && !(e&&!strcmp(e,"default"));}
+    if(s_perf_on)extensions_all[extensions_n++]=XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME;
     fprintf(stdout,"psxrecomp: OpenXR hand extensions: tracking %d mesh %d aim %d data-source %d simultaneous %d\n",
             s_ht_on,s_hm_on,s_aim_on,s_ds_on,s_sim_on);
     const char *const *extensions=extensions_all;
@@ -495,6 +507,30 @@ static int initialize(void) {
     XrSessionCreateInfo sci={XR_TYPE_SESSION_CREATE_INFO};sci.next=&binding;sci.systemId=s_system;
     if(!check(xrCreateSession(s_instance,&sci,&s_session),"session"))return 0;
 #if defined(__ANDROID__)
+    if(s_perf_on) {   /* the Quest's CPU and GPU clocks: a higher floor than the default (2026-11-24: 90 Hz missed frames) */
+        PFN_xrPerfSettingsSetPerformanceLevelEXT set=NULL;
+        xrGetInstanceProcAddr(s_instance,"xrPerfSettingsSetPerformanceLevelEXT",(PFN_xrVoidFunction*)&set);
+        const char *e=getenv("PSX_XR_PERF");
+        XrPerfSettingsLevelEXT lv=(e&&!strcmp(e,"boost"))?XR_PERF_SETTINGS_LEVEL_BOOST_EXT:XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
+        XrResult rc=set?set(s_session,XR_PERF_SETTINGS_DOMAIN_CPU_EXT,lv):XR_ERROR_FUNCTION_UNSUPPORTED;
+        XrResult rg=set?set(s_session,XR_PERF_SETTINGS_DOMAIN_GPU_EXT,lv):XR_ERROR_FUNCTION_UNSUPPORTED;
+        fprintf(stdout,"psxrecomp: OpenXR performance level %s: CPU %d, GPU %d\n",lv==XR_PERF_SETTINGS_LEVEL_BOOST_EXT?"boost":"sustained high",(int)rc,(int)rg);
+    }
+    if(s_rr_on) {   /* the display's refresh rates (Quest 3: 72, 80, 90, 120) */
+        PFN_xrEnumerateDisplayRefreshRatesFB en=NULL;PFN_xrGetDisplayRefreshRateFB get=NULL;
+        xrGetInstanceProcAddr(s_instance,"xrEnumerateDisplayRefreshRatesFB",(PFN_xrVoidFunction*)&en);
+        xrGetInstanceProcAddr(s_instance,"xrGetDisplayRefreshRateFB",(PFN_xrVoidFunction*)&get);
+        xrGetInstanceProcAddr(s_instance,"xrRequestDisplayRefreshRateFB",(PFN_xrVoidFunction*)&s_rr_request);
+        uint32_t n=0;
+        if(en && XR_SUCCEEDED(en(s_session,0,&n,NULL)) && n) {
+            float tmp[32];if(n>32)n=32;
+            if(XR_SUCCEEDED(en(s_session,n,&n,tmp)))for(uint32_t i=0;i<n && s_rr_n<8;i++)s_rr_list[s_rr_n++]=tmp[i];
+        }
+        float now=0;if(get && XR_SUCCEEDED(get(s_session,&now)))s_rr_now=now;
+        fprintf(stdout,"psxrecomp: OpenXR refresh rates:");
+        for(int i=0;i<s_rr_n;i++)fprintf(stdout," %.0f",s_rr_list[i]);
+        fprintf(stdout," Hz (now %.0f)\n",s_rr_now);
+    }
     memset(&s_joints,0,sizeof s_joints);
     if(s_ht_on) {   /* a tracker per hand; a failure only means no hand tracking */
         XrSystemHandTrackingPropertiesEXT hp={XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
@@ -671,11 +707,25 @@ static int initialize(void) {
  * (Fighting Mania VR play log, 2026-11-21). */
 static int s_profile_dirty=1, s_profile_retries=10;
 static int events(void) {
+#if defined(__ANDROID__)
+    if(s_rr_request && s_session && s_rr_want>0 && s_rr_want!=s_rr_asked) {
+        s_rr_asked=s_rr_want;
+        XrResult rr=s_rr_request(s_session,s_rr_want);
+        fprintf(stdout,"psxrecomp: OpenXR refresh rate %.0f Hz asked (%d)\n",s_rr_want,(int)rr);
+    }
+#endif
     for(;;) {
         XrEventDataBuffer event={XR_TYPE_EVENT_DATA_BUFFER};
         XrResult r=xrPollEvent(s_instance,&event);
         if(r==XR_EVENT_UNAVAILABLE)break;
         if(!check(r,"events"))return 0;
+#if defined(__ANDROID__)
+        if(event.type==XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
+            const XrEventDataDisplayRefreshRateChangedFB *rc=(const void*)&event;
+            s_rr_now=rc->toDisplayRefreshRate;
+            fprintf(stdout,"psxrecomp: OpenXR refresh rate %.0f -> %.0f Hz\n",rc->fromDisplayRefreshRate,rc->toDisplayRefreshRate);
+        }
+#endif
         if(event.type==XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             XrEventDataSessionStateChanged *e=(void*)&event;
             s_stats.state=e->state;
@@ -769,14 +819,20 @@ static void hands_locate(int focused) {
         XrHandJointVelocityEXT jv[XR_HAND_JOINT_COUNT_EXT];
         XrHandJointVelocitiesEXT vels={XR_TYPE_HAND_JOINT_VELOCITIES_EXT};
         vels.jointCount=XR_HAND_JOINT_COUNT_EXT;vels.jointVelocities=jv;
+        /* XR_EXT_hand_tracking_data_source: where this frame's joints came
+         * from. A hand the runtime reports as made from a held controller is
+         * not a bare hand (Quest 3, hands and controllers at once, 2026-11-24). */
+        XrHandTrackingDataSourceStateEXT dss={XR_TYPE_HAND_TRACKING_DATA_SOURCE_STATE_EXT};
         {   void *chain=NULL;
             vels.next=chain;chain=&vels;
+            if(s_ds_on){dss.next=chain;chain=&dss;}
             if(s_aim_on){as.next=chain;chain=&as;}
             if(s_hm_on){hs.next=chain;chain=&hs;}
             locs.next=chain; }
         XrHandJointsLocateInfoEXT li={XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
         li.baseSpace=s_space;li.time=s_time;
         if(XR_FAILED(s_ht_locate(s_ht[h],&li,&locs)) || !locs.isActive)continue;
+        if(s_ds_on && dss.isActive && dss.dataSource!=XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT)continue;
         int palm_ok=0;
         for(int j=0;j<PSX_MOD_XR_HAND_JOINTS && j<XR_HAND_JOINT_COUNT_EXT;j++) {
             const XrHandJointLocationEXT *l=&jl[j];
@@ -1221,6 +1277,30 @@ void psx_openxr_set_render_scale(float scale) {
     s_render_scale=scale;
 }
 float psx_openxr_render_scale(void){return s_render_scale;}
+/* Refresh rate (XR_FB_display_refresh_rate; Quest): the rates the display
+ * offers, the one it runs at, and a request (applied on the XR thread at the
+ * next frame; 0 = leave it). */
+int psx_openxr_refresh_rates(float *out,int max) {
+#if defined(__ANDROID__)
+    int n=0;for(;n<s_rr_n && n<max;n++)if(out)out[n]=s_rr_list[n];return n;
+#else
+    (void)out;(void)max;return 0;
+#endif
+}
+float psx_openxr_refresh_rate(void) {
+#if defined(__ANDROID__)
+    return s_rr_now;
+#else
+    return 0.0f;
+#endif
+}
+void psx_openxr_request_refresh_rate(float hz) {
+#if defined(__ANDROID__)
+    s_rr_want=hz;
+#else
+    (void)hz;
+#endif
+}
 void psx_openxr_eye_extent(uint32_t eye,int w,int h) {
     if(eye<2 && w>0 && h>0){s_eye_ext[eye][0]=w;s_eye_ext[eye][1]=h;}
 }

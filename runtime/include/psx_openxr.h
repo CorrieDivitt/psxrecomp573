@@ -52,6 +52,9 @@ int psx_openxr_haptic(uint32_t hand,float amplitude,uint32_t duration_ms);
 void psx_openxr_set_render_scale(float scale);   /* 0.5..1: dynamic resolution of the host scene */
 float psx_openxr_render_scale(void);
 void psx_openxr_eye_extent(uint32_t eye,int w,int h);
+int psx_openxr_refresh_rates(float *out,int max);   /* XR_FB_display_refresh_rate (Quest) */
+float psx_openxr_refresh_rate(void);
+void psx_openxr_request_refresh_rate(float hz);
 int psx_openxr_eye_scene(uint32_t eye,double near_m,double far_m,float view[16],float proj[16],
                          double eye_p[3],double eye_q[4],uint32_t *origin_valid,
                          double origin_p[3],double origin_q[4],uint64_t *predicted_time);
