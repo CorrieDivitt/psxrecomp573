@@ -278,6 +278,9 @@ static int check(XrResult r,const char *stage) {
 #if defined(__linux__) && !defined(__ANDROID__)
         fprintf(stdout,"psxrecomp: OpenXR %s failed (XrResult %d)\n",stage,(int)r);
 #endif
+#if defined(_WIN32)
+        fprintf(stdout,"psxrecomp: OpenXR %s failed (XrResult %d)\n",stage,(int)r);fflush(stdout);
+#endif
         if(r==XR_ERROR_SESSION_LOST || r==XR_ERROR_INSTANCE_LOST) {
             s_reset_pending=1;s_reset_stage=r==XR_ERROR_SESSION_LOST?"session_lost":"instance_lost";
         }
@@ -566,6 +569,14 @@ static int initialize(void) {
     if(check(xrGetInstanceProperties(s_instance,&ip),"instance_properties"))
         memcpy(s_stats.runtime,ip.runtimeName,sizeof s_stats.runtime);
     s_stats.runtime[sizeof s_stats.runtime-1]=0;
+#if defined(_WIN32)
+    {
+        const char *rj=getenv("XR_RUNTIME_JSON");
+        fprintf(stdout,"psxrecomp: OpenXR runtime in use: %s (version %u.%u.%u); XR_RUNTIME_JSON=%s\n",s_stats.runtime,
+                (unsigned)XR_VERSION_MAJOR(ip.runtimeVersion),(unsigned)XR_VERSION_MINOR(ip.runtimeVersion),
+                (unsigned)XR_VERSION_PATCH(ip.runtimeVersion),rj&&*rj?rj:"(not set)");fflush(stdout);
+    }
+#endif
     XrSystemGetInfo si={XR_TYPE_SYSTEM_GET_INFO};si.formFactor=XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     if(!check(xrGetSystem(s_instance,&si,&s_system),"system"))return 0;
 #if defined(__ANDROID__)
@@ -1272,6 +1283,9 @@ int psx_openxr_begin(int width,int height,double units) {
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
             fprintf(stdout,"psxrecomp: OpenXR start-up stopped at: %s\n",s_stats.stage?s_stats.stage:"?");
+#endif
+#if defined(_WIN32)
+            fprintf(stdout,"psxrecomp: OpenXR start-up stopped at: %s (last XrResult %d)\n",s_stats.stage?s_stats.stage:"?",(int)s_stats.result);fflush(stdout);
 #endif
             if(s_recovering) {
                 /* The runtime/headset is still gone after a loss. Stay enabled,
