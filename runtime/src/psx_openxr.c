@@ -157,6 +157,36 @@ int psx_openxr_surface_valid(const PSXModOpenXRSurface *v) {
 typedef XrSwapchainImageOpenGLESKHR psx_xr_image_t;
 #define PSX_XR_IMAGE_TYPE XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR
 #define PSX_XR_GL_EXTENSION XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME
+#elif defined(__linux__) && !defined(__ANDROID__)
+/* Linux arm64 / Steam Frame (2026-12-20): desktop OpenGL through GLX (XrGraphicsBindingOpenGLXlibKHR).
+ * libGL is not linked: SDL has it loaded for the GLX context, and the few GL/GLX calls
+ * made here go through dlsym on it, so the program gains no new library dependency. */
+#include <dlfcn.h>
+#include <X11/Xlib.h>
+#include <GL/glx.h>
+#define XR_USE_PLATFORM_XLIB
+#define XR_USE_GRAPHICS_API_OPENGL
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+typedef XrSwapchainImageOpenGLKHR psx_xr_image_t;
+#define PSX_XR_IMAGE_TYPE XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR
+#define PSX_XR_GL_EXTENSION XR_KHR_OPENGL_ENABLE_EXTENSION_NAME
+#define PSX_XR_VALVE_EXTENSION "XR_VALVE_frame_controller_interaction"
+static void *psx_xr_gl_sym(const char *name) {
+    static void *lib;
+    if(!lib){lib=dlopen("libGL.so.1",RTLD_LAZY|RTLD_NOLOAD);if(!lib)lib=dlopen("libGL.so.1",RTLD_LAZY|RTLD_GLOBAL);}
+    return lib?dlsym(lib,name):NULL;
+}
+static void psx_xr_glGetIntegerv(GLenum pname,GLint *out) {
+    static void (*fn)(GLenum,GLint*);
+    if(!fn) {
+        void *(*gp)(const unsigned char*)=(void *(*)(const unsigned char*))psx_xr_gl_sym("glXGetProcAddressARB");
+        if(gp)*(void **)&fn=gp((const unsigned char*)"glGetIntegerv");
+        if(!fn)*(void **)&fn=psx_xr_gl_sym("glGetIntegerv");
+    }
+    if(fn)fn(pname,out);else *out=0;
+}
+#define glGetIntegerv psx_xr_glGetIntegerv
 #else
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -182,6 +212,9 @@ static uint64_t xr_trace_us(uint64_t ticks) {
     return (uint64_t)((double)ticks * inv);
 }
 static XrInstance s_instance;
+#if defined(__linux__) && !defined(__ANDROID__)
+static int s_valve_on;                      /* XR_VALVE_frame_controller_interaction enabled */
+#endif
 #if defined(__ANDROID__)
 static int s_fov_on,s_fov_level;
 static int s_ht_on;                       /* XR_EXT_hand_tracking enabled */
@@ -240,6 +273,9 @@ static int check(XrResult r,const char *stage) {
     if(XR_FAILED(r)) {
         s_stats.stage=s_stats.last_failure=stage;s_stats.last_failure_result=r;s_stats.failures++;
 #if defined(__ANDROID__)
+        fprintf(stdout,"psxrecomp: OpenXR %s failed (XrResult %d)\n",stage,(int)r);
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
         fprintf(stdout,"psxrecomp: OpenXR %s failed (XrResult %d)\n",stage,(int)r);
 #endif
         if(r==XR_ERROR_SESSION_LOST || r==XR_ERROR_INSTANCE_LOST) {
@@ -319,7 +355,13 @@ static int input_initialize(void) {
     XrInteractionProfileSuggestedBinding suggest={XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
     suggest.interactionProfile=profile; suggest.countSuggestedBindings=n; suggest.suggestedBindings=bindings;
     s_stats.touch_bindings_result=(int32_t)xrSuggestInteractionProfileBindings(s_instance,&suggest);
+#if defined(__linux__) && !defined(__ANDROID__)
+    /* A runtime that does not know the Touch profile (the Frame's) may refuse it: not fatal here. */
+    fprintf(stdout,"psxrecomp: OpenXR Touch controller bindings suggested: XrResult %d%s\n",
+            (int)s_stats.touch_bindings_result,s_stats.touch_bindings_result<0?" (refused, continuing)":"");
+#else
     if(!check((XrResult)s_stats.touch_bindings_result,"touch_bindings"))return 0;
+#endif
     /* Fallback the runtime may bind when it does not offer the Touch profile
      * (or offers it only for other devices): select = primary, menu = menu,
      * plus both poses. Not fatal when refused. */
@@ -349,6 +391,42 @@ static int input_initialize(void) {
             s_stats.simple_bindings_result=(int32_t)xrSuggestInteractionProfileBindings(s_instance,&ss);
         }
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    if(s_valve_on) {   /* the Steam Frame's controllers (Touch layout where it maps; see the notes in the build report) */
+        const char *fp[2][7]={
+            {"/user/hand/left/input/thumbstick","/user/hand/left/input/trigger/value",
+             "/user/hand/left/input/squeeze/value","/user/hand/left/input/dpad_down/click",
+             "/user/hand/left/input/dpad_up/click","/user/hand/left/input/view/click",
+             "/user/hand/left/input/thumbstick/click"},
+            {"/user/hand/right/input/thumbstick","/user/hand/right/input/trigger/value",
+             "/user/hand/right/input/squeeze/value","/user/hand/right/input/a/click",
+             "/user/hand/right/input/b/click",NULL,"/user/hand/right/input/thumbstick/click"}};
+        XrPath valve;XrActionSuggestedBinding vb[19];uint32_t vn=0;
+        int ok=check(xrStringToPath(s_instance,"/interaction_profiles/valve/frame_controller_valve",&valve),"frame_profile");
+        for(int e=0;e<2 && ok;e++)for(int a=0;a<7 && ok;a++)if(fp[e][a]) {
+            vb[vn].action=actions[a];
+            ok=check(xrStringToPath(s_instance,fp[e][a],&vb[vn].binding),"frame_input_path");
+            vn++;
+        }
+        for(int e=0;e<2 && ok;e++)for(int k=0;k<2 && ok;k++) {
+            vb[vn].action=s_pose_action[k];
+            ok=check(xrStringToPath(s_instance,pose_paths[e][k],&vb[vn].binding),"frame_pose_path");
+            vn++;
+        }
+        for(int e=0;e<2 && ok;e++) {
+            vb[vn].action=s_haptic;
+            ok=check(xrStringToPath(s_instance,e?"/user/hand/right/output/haptic":"/user/hand/left/output/haptic",
+                                    &vb[vn].binding),"frame_haptic_path");
+            vn++;
+        }
+        if(ok) {
+            XrInteractionProfileSuggestedBinding vs={XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+            vs.interactionProfile=valve;vs.countSuggestedBindings=vn;vs.suggestedBindings=vb;
+            XrResult vr=xrSuggestInteractionProfileBindings(s_instance,&vs);
+            fprintf(stdout,"psxrecomp: OpenXR Frame controller (valve) bindings suggested: %u bindings, XrResult %d\n",vn,(int)vr);
+        }
+    }
+#endif
     XrSessionActionSetsAttachInfo attach={XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     attach.countActionSets=1; attach.actionSets=&s_actions;
     return check(xrAttachSessionActionSets(s_session,&attach),"attach_actions");
@@ -389,12 +467,18 @@ static int initialize(void) {
     ext=calloc(count,sizeof *ext); if(!ext){s_stats.stage="extensions_memory";return 0;}
     for(uint32_t i=0;i<count;i++)ext[i].type=XR_TYPE_EXTENSION_PROPERTIES;
     int supported=0;
+#if defined(__linux__) && !defined(__ANDROID__)
+    s_valve_on=0;
+#endif
 #if defined(__ANDROID__)
     int fov_have=0;   /* Meta fixed foveated rendering: all three extensions */
 #endif
     if(check(xrEnumerateInstanceExtensionProperties(NULL,count,&count,ext),"extensions"))
         for(uint32_t i=0;i<count;i++) {
             if(!strcmp(ext[i].extensionName,PSX_XR_GL_EXTENSION))supported=1;
+#if defined(__linux__) && !defined(__ANDROID__)
+            if(!strcmp(ext[i].extensionName,PSX_XR_VALVE_EXTENSION))s_valve_on=1;
+#endif
 #if defined(__ANDROID__)
             if(!strcmp(ext[i].extensionName,XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME))fov_have|=1;
             if(!strcmp(ext[i].extensionName,XR_FB_FOVEATION_EXTENSION_NAME))fov_have|=2;
@@ -410,6 +494,12 @@ static int initialize(void) {
         }
     free(ext);
     if(!supported){s_stats.stage="opengl_extension_missing";return 0;}
+#if defined(__linux__) && !defined(__ANDROID__)
+    {   const char *e=getenv("PSX_XR_VALVE");   /* PSX_XR_VALVE=0: do not ask for the Frame controller profile */
+        if(e&&*e=='0')s_valve_on=0; }
+    fprintf(stdout,"psxrecomp: OpenXR Linux: %u extensions offered; %s present; %s %s\n",count,PSX_XR_GL_EXTENSION,
+            PSX_XR_VALVE_EXTENSION,s_valve_on?"present, enabled":"off");
+#endif
 #if defined(__ANDROID__)
     /* PSX_XR_FOVEATION: 0 off, 1 low, 2 medium, 3 high (default). */
     {const char *e=getenv("PSX_XR_FOVEATION");s_fov_level=(e&&*e)?atoi(e):3;
@@ -450,6 +540,10 @@ static int initialize(void) {
             (fov_have&7)==7?"present":"missing",s_fov_level);
     XrInstanceCreateInfoAndroidKHR aci={XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
     aci.applicationVM=s_jvm;aci.applicationActivity=s_activity;
+#elif defined(__linux__) && !defined(__ANDROID__)
+    const char *extensions[2];uint32_t extensions_n=0;
+    extensions[extensions_n++]=PSX_XR_GL_EXTENSION;
+    if(s_valve_on)extensions[extensions_n++]=PSX_XR_VALVE_EXTENSION;
 #else
     const char *extensions[]={PSX_XR_GL_EXTENSION};
 #endif
@@ -461,6 +555,8 @@ static int initialize(void) {
     strcpy(ci.applicationInfo.engineName,"psxrecomp");
     ci.applicationInfo.apiVersion=XR_API_VERSION_1_0;
 #if defined(__ANDROID__)
+    ci.enabledExtensionCount=extensions_n;ci.enabledExtensionNames=extensions;
+#elif defined(__linux__) && !defined(__ANDROID__)
     ci.enabledExtensionCount=extensions_n;ci.enabledExtensionNames=extensions;
 #else
     ci.enabledExtensionCount=(uint32_t)(sizeof extensions/sizeof extensions[0]);ci.enabledExtensionNames=extensions;
@@ -498,6 +594,34 @@ static int initialize(void) {
         eglQueryContext(binding.display,binding.context,EGL_CONFIG_ID,&cfg_id);
         const EGLint want[]={EGL_CONFIG_ID,cfg_id,EGL_NONE};
         if(!eglChooseConfig(binding.display,want,&binding.config,1,&n) || n<1){s_stats.stage="egl_config";return 0;}
+    }
+#elif defined(__linux__) && !defined(__ANDROID__)
+    /* GLX: the display, drawable and context current on THIS thread (the XR thread made its shared
+     * context current on the window), the FBConfig that context was made with and that config's visual. */
+    XrGraphicsBindingOpenGLXlibKHR binding={XR_TYPE_GRAPHICS_BINDING_OPENGL_XLIB_KHR};
+    {
+        GLXContext (*get_ctx)(void)=(GLXContext (*)(void))psx_xr_gl_sym("glXGetCurrentContext");
+        Display *(*get_dpy)(void)=(Display *(*)(void))psx_xr_gl_sym("glXGetCurrentDisplay");
+        GLXDrawable (*get_draw)(void)=(GLXDrawable (*)(void))psx_xr_gl_sym("glXGetCurrentDrawable");
+        int (*query)(Display *,GLXContext,int,int *)=(int (*)(Display *,GLXContext,int,int *))psx_xr_gl_sym("glXQueryContext");
+        GLXFBConfig *(*choose)(Display *,int,const int *,int *)=
+            (GLXFBConfig *(*)(Display *,int,const int *,int *))psx_xr_gl_sym("glXChooseFBConfig");
+        int (*attrib)(Display *,GLXFBConfig,int,int *)=(int (*)(Display *,GLXFBConfig,int,int *))psx_xr_gl_sym("glXGetFBConfigAttrib");
+        if(!get_ctx||!get_dpy||!get_draw||!query||!choose||!attrib){s_stats.stage="glx_functions";return 0;}
+        GLXContext cx=get_ctx();Display *dpy=get_dpy();GLXDrawable draw=get_draw();
+        if(!cx||!dpy||!draw){s_stats.stage="opengl_context";return 0;}
+        int fbid=0,screen=0,n=0,vid=0;
+        query(dpy,cx,GLX_FBCONFIG_ID,&fbid);query(dpy,cx,GLX_SCREEN,&screen);
+        const int want[]={GLX_FBCONFIG_ID,fbid,None};
+        GLXFBConfig *cfg=choose(dpy,screen,want,&n);   /* the array is not freed: once per session, a few bytes */
+        if(!cfg||n<1){s_stats.stage="glx_fbconfig";return 0;}
+        attrib(dpy,cfg[0],GLX_VISUAL_ID,&vid);
+        binding.xDisplay=dpy;binding.visualid=(uint32_t)vid;binding.glxFBConfig=cfg[0];
+        binding.glxDrawable=draw;binding.glxContext=cx;
+        fprintf(stdout,"psxrecomp: OpenXR binding: XrGraphicsBindingOpenGLXlibKHR (GLX), display %p, fbconfig id %d, visualid 0x%x, drawable 0x%lx, context %p, GL %d.%d (runtime wants %u.%u to %u.%u)\n",
+                (void *)dpy,fbid,(unsigned)vid,(unsigned long)draw,(void *)cx,(int)major,(int)minor,
+                (unsigned)XR_VERSION_MAJOR(req.minApiVersionSupported),(unsigned)XR_VERSION_MINOR(req.minApiVersionSupported),
+                (unsigned)XR_VERSION_MAJOR(req.maxApiVersionSupported),(unsigned)XR_VERSION_MINOR(req.maxApiVersionSupported));
     }
 #else
     XrGraphicsBindingOpenGLWin32KHR binding={XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR};
@@ -698,6 +822,10 @@ static int initialize(void) {
     fprintf(stdout,"psxrecomp: OpenXR session created (%s), eyes %dx%d, swapchain format 0x%llX\n",
             s_stats.runtime,s_w[0],s_h[0],(unsigned long long)s_stats.swapchain_format);
 #endif
+#if defined(__linux__) && !defined(__ANDROID__)
+    fprintf(stdout,"psxrecomp: OpenXR session created (%s), eyes %dx%d, swapchain format 0x%llX\n",
+            s_stats.runtime,s_w[0],s_h[0],(unsigned long long)s_stats.swapchain_format);
+#endif
     return 1;
 }
 /* Ask for the bound interaction profiles only when the runtime says they
@@ -729,6 +857,10 @@ static int events(void) {
         if(event.type==XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             XrEventDataSessionStateChanged *e=(void*)&event;
             s_stats.state=e->state;
+#if defined(__linux__) && !defined(__ANDROID__)
+            {   static const char *const names[]={"UNKNOWN","IDLE","READY","SYNCHRONIZED","VISIBLE","FOCUSED","STOPPING","LOSS_PENDING","EXITING"};
+                fprintf(stdout,"psxrecomp: OpenXR session state -> %s (%d)\n",(int)e->state>=0&&(int)e->state<9?names[(int)e->state]:"?",(int)e->state); }
+#endif
             if(e->state==XR_SESSION_STATE_READY && !s_stats.running) {
                 XrSessionBeginInfo begin={XR_TYPE_SESSION_BEGIN_INFO};
                 begin.primaryViewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -880,6 +1012,15 @@ static void hands_locate(int focused) {
                                  &n,s_stats.hand_profile[e]);
             s_stats.hand_profile[e][sizeof s_stats.hand_profile[e]-1]=0;
         }
+#if defined(__linux__) && !defined(__ANDROID__)
+        {   static char last[2][sizeof s_stats.hand_profile[0]];
+            if(strcmp(last[0],s_stats.hand_profile[0]) || strcmp(last[1],s_stats.hand_profile[1])) {
+                memcpy(last,s_stats.hand_profile,sizeof last);
+                fprintf(stdout,"psxrecomp: OpenXR interaction profile: left %s, right %s\n",
+                        s_stats.hand_profile[0][0]?s_stats.hand_profile[0]:"(none)",s_stats.hand_profile[1][0]?s_stats.hand_profile[1]:"(none)");
+            }
+        }
+#endif
         if(s_stats.hand_profile[0][0] && s_stats.hand_profile[1][0])s_profile_retries=0;
         const uint64_t took=psx_host_mono_ms()-t0;
         if(took>=5u)fprintf(stderr,"psxrecomp: OpenXR: reading the controller profiles took %llu ms\n",(unsigned long long)took);
@@ -1129,6 +1270,9 @@ int psx_openxr_begin(int width,int height,double units) {
 #if defined(__ANDROID__)
             fprintf(stdout,"psxrecomp: OpenXR start-up stopped at: %s\n",s_stats.stage?s_stats.stage:"?");
 #endif
+#if defined(__linux__) && !defined(__ANDROID__)
+            fprintf(stdout,"psxrecomp: OpenXR start-up stopped at: %s\n",s_stats.stage?s_stats.stage:"?");
+#endif
             if(s_recovering) {
                 /* The runtime/headset is still gone after a loss. Stay enabled,
                  * release the partial stack and try again later; the failure
@@ -1314,7 +1458,31 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
     XrCompositionLayerProjectionView pv[2]={{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     int complete=keep && copy && s_stats.tracking;
     int quad=s_quad_distance>0;
+#if defined(__linux__) && !defined(__ANDROID__)
+    /* Linux-only switches: FM573_XR_EYE_ORDER=rl draws and releases the right eye first. FM573_XR_FINISH=1 makes the scene copy
+     * glFinish before the release (gpu_gl_renderer.c): a TEST switch only, NOT shippable (it costs too much rate). Per-eye times are
+     * logged only while a switch is on. FM573_XR_FENCE is ON by default (F17); only a value starting with '0' turns it off. */
+    static int sw_init,sw_rl,sw_fin,sw_rf,sw_fence;
+    if(!sw_init){
+        const char *o=getenv("FM573_XR_EYE_ORDER"),*f=getenv("FM573_XR_FINISH"),*rf=getenv("FM573_XR_RELFLUSH"),*fe=getenv("FM573_XR_FENCE");
+        sw_rl=o&&(o[0]=='r'||o[0]=='R');sw_fin=f&&f[0]&&f[0]!='0';
+        sw_rf=rf&&rf[0]&&rf[0]!='0';sw_fence=!(fe&&fe[0]=='0');sw_init=1;
+        fprintf(stdout,"psxrecomp: OpenXR test switches: eye order %s, glFinish before release %s, glFlush after release %s, fence wait before last release %s\n",
+                sw_rl?"right-left":"left-right (default)",sw_fin?"on":"off",sw_rf?"on":"off",sw_fence?"on (default)":"off (FM573_XR_FENCE=0)");
+    }
+    /* FM573_XR_RELFLUSH=1: glFlush right after each eye's release; off by default, it did NOT fix the flicker (F15 test t2).
+     * FM573_XR_FENCE (default ON, =0 off): one fence after the last eye's draw+copy, waited on (<= 50 ms) just before that eye's
+     * release; this removed the flicker on the Frame (F15 test t3). See gpu_gl_renderer.c. */
+    extern void psx_gl_xr_flush(void) __attribute__((visibility("hidden")));
+    extern int psx_gl_xr_fence_wait(uint64_t) __attribute__((visibility("hidden")));
+    static uint64_t eye_sum[2],eye_max[2],eye_rel[2],fence_sum,fence_max;static unsigned eye_n,fence_to;static int fence_warned;
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+    for(int k=0;k<(quad?1:2) && complete;k++) {
+        const int eye=(sw_rl && !quad)?1-k:k;
+#else
     for(int eye=0;eye<(quad?1:2) && complete;eye++) {
+#endif
         uint32_t index=0;
         trace_t = gl_renderer_perf_ticks();
         XrSwapchainImageAcquireInfo ai={XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -1335,10 +1503,27 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
                 s_stats.stage="copy_image";s_stats.failures++;complete=0;
             }
             psx_frame_trace_add(PSX_TRACE_XR_COPY, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
+#if defined(__linux__) && !defined(__ANDROID__)
+            if(sw_rl||sw_fin||sw_rf||sw_fence){uint64_t u=xr_trace_us(gl_renderer_perf_ticks()-trace_t);eye_sum[eye]+=u;if(u>eye_max[eye])eye_max[eye]=u;}
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+            if(sw_fence && k==(quad?0:1)){
+                uint64_t ft=gl_renderer_perf_ticks();
+                int fr=psx_gl_xr_fence_wait(50000000ull);
+                uint64_t fu=xr_trace_us(gl_renderer_perf_ticks()-ft);fence_sum+=fu;if(fu>fence_max)fence_max=fu;
+                if(fr!=0){fence_to++;if(!fence_warned){fence_warned=1;fprintf(stdout,"psxrecomp: XR fence wait %s after %.2f ms (logged once)\n",fr>0?"TIMED OUT":"not possible",fu/1000.0);fflush(stdout);}}
+            }
+#endif
             trace_t = gl_renderer_perf_ticks();
             XrSwapchainImageReleaseInfo ri={XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             if(!check(xrReleaseSwapchainImage(s_chain[eye],&ri),"release"))complete=0;
+#if defined(__linux__) && !defined(__ANDROID__)
+            if(sw_rf)psx_gl_xr_flush();
+#endif
             psx_frame_trace_add(PSX_TRACE_XR_RELEASE, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
+#if defined(__linux__) && !defined(__ANDROID__)
+            if(sw_rl||sw_fin||sw_rf||sw_fence)eye_rel[eye]+=xr_trace_us(gl_renderer_perf_ticks()-trace_t);
+#endif
         } else {
             /* Acquired but never writable. Release it best-effort so the acquire
              * count cannot leak; a runtime that refuses (the wait never completed)
@@ -1373,6 +1558,15 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
         psx_frame_trace_add(PSX_TRACE_POSE_AGE,
                             xr_trace_us(gl_renderer_perf_ticks()-s_pose_sample_ticks));
     psx_frame_trace_xr_cadence(s_display_delta_us, complete);
+#if defined(__linux__) && !defined(__ANDROID__)
+    if((sw_rl||sw_fin||sw_rf||sw_fence) && complete && ++eye_n>=240){
+        fprintf(stdout,"psxrecomp: XR eye time (240 frames, draw+copy incl. finish, release): left avg %.2f max %.2f ms rel %.2f ms; right avg %.2f max %.2f ms rel %.2f ms\n",
+                eye_sum[0]/240000.0,eye_max[0]/1000.0,eye_rel[0]/240000.0,eye_sum[1]/240000.0,eye_max[1]/1000.0,eye_rel[1]/240000.0);
+        if(sw_fence)fprintf(stdout,"psxrecomp: XR fence wait (240 frames, before last release): avg %.2f max %.2f ms, timeouts %u\n",fence_sum/240000.0,fence_max/1000.0,fence_to);
+        fflush(stdout);
+        eye_n=0;fence_sum=fence_max=0;fence_to=0;for(int i=0;i<2;i++)eye_sum[i]=eye_max[i]=eye_rel[i]=0;
+    }
+#endif
     if(ok && complete) {
         s_stats.submitted_session_generation=s_stats.session_generation;
         s_stats.submitted_surfaces=quad?0:((s_surface_mask&1)!=0)+((s_surface_mask&2)!=0);

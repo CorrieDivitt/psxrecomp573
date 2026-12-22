@@ -9,9 +9,12 @@ include_guard(GLOBAL)
 # a 4.6 GL context. The environment variable is also accepted as PSX_OPENXR_ENABLE;
 # see docs/OPENXR_RENDERING.md.
 option(PSX_OPENXR "Build experimental Win32/OpenGL OpenXR backend" OFF)
+# Linux desktop OpenGL through GLX (Steam Frame, arm64). Default OFF: the only thing it does is lift the
+# platform check below for a Linux target (psx_openxr.c has its own Linux-only branch).
+option(PSX_OPENXR_LINUX "Allow PSX_OPENXR on a Linux target (OpenGL through GLX)" OFF)
 if(PSX_OPENXR)
-    if(NOT WIN32 AND NOT ANDROID)
-        message(FATAL_ERROR "PSX_OPENXR currently supports Win32/OpenGL and Android/OpenGL ES (psxrecomp573)")
+    if(NOT WIN32 AND NOT ANDROID AND NOT (PSX_OPENXR_LINUX AND CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+        message(FATAL_ERROR "PSX_OPENXR currently supports Win32/OpenGL and Android/OpenGL ES (psxrecomp573); Linux needs -DPSX_OPENXR_LINUX=ON")
     endif()
     include(FetchContent)
     include("${CMAKE_CURRENT_LIST_DIR}/../cmake/psx_dependency_archive.cmake")

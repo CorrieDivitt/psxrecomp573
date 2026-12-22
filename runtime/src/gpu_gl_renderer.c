@@ -9095,6 +9095,25 @@ static int openxr_scene_capture_game(void) {
     return 1;
 }
 
+#if defined(__linux__) && !defined(__ANDROID__) && defined(PSX_OPENXR)
+/* F15/F17 Linux switches (called from psx_openxr.c, XR thread, its GL context current):
+ * psx_gl_xr_flush: glFlush right after an eye's xrReleaseSwapchainImage (FM573_XR_RELFLUSH; off by default, did not fix the flicker).
+ * psx_gl_xr_fence_wait: one fence after the last eye's draw+copy, waited on (with flush) before that eye's release (FM573_XR_FENCE; ON by default, =0 off).
+ * Returns 0 done, 1 timed out, -1 not possible (no sync functions / fence failed). */
+typedef GLenum (APIENTRY *PFN_glClientWaitSync_x)(void *, GLbitfield, uint64_t);
+__attribute__((visibility("hidden"))) void psx_gl_xr_flush(void){glFlush();}
+__attribute__((visibility("hidden"))) int psx_gl_xr_fence_wait(uint64_t timeout_ns){
+    static PFN_glClientWaitSync_x cw;static int init;
+    if(!init){cw=(PFN_glClientWaitSync_x)(void *)SDL_GL_GetProcAddress("glClientWaitSync");init=1;}
+    if(!cw||!p_glFenceSync||!p_glDeleteSync)return -1;
+    void *f=p_glFenceSync(0x9117 /* SYNC_GPU_COMMANDS_COMPLETE */,0);
+    if(!f)return -1;
+    GLenum r=cw(f,0x00000001 /* SYNC_FLUSH_COMMANDS_BIT */,timeout_ns);
+    p_glDeleteSync(f);
+    return (r==0x911A /* ALREADY_SIGNALED */||r==0x911C /* CONDITION_SATISFIED */)?0:(r==0x911B /* TIMEOUT_EXPIRED */?1:-1);
+}
+#endif
+
 /* PSXOpenXRCopy for the host scene: render the application's world into the
  * eye's swapchain image with a private depth buffer, then restore the GL state
  * the native renderer relies on. */
@@ -9169,6 +9188,13 @@ static int openxr_copy_scene(uint32_t eye,uint32_t texture,int w,int h) {
              * do not write it out to memory (1680x1760 x 4 bytes per eye). */
             const GLenum discard[1]={PSXGL_DEPTH_STENCIL_ATTACHMENT};
             glInvalidateFramebuffer(PSXGL_DRAW_FRAMEBUFFER,1,discard);
+        }
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+        {   /* F7 TEST switch FM573_XR_FINISH=1 (not shippable, costs too much rate): wait for the eye's GPU work before its swapchain image is released */
+            static int fin=-1;
+            if(fin<0){const char *f=getenv("FM573_XR_FINISH");fin=(f&&f[0]&&f[0]!='0');}
+            if(fin)glFinish();
         }
 #endif
         glFlush();
