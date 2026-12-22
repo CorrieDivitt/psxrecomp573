@@ -268,9 +268,121 @@ static uint64_t s_pose_sample_ticks;
 static int s_reset_pending,s_exit_pending,s_recovering;
 static const char *s_reset_stage;
 static uint64_t s_retry_ms;
+#if defined(_WIN32)
+/* FM573_XR_DIAG=1: diagnostics only (default off, no behaviour or output change). Tests the guess that the
+ * scene thread's GL context stops being current after a failed xrEndFrame. Every line starts "psxrecomp: XRDIAG". */
+static int s_xd_on=-1;
+static HGLRC s_xd_rc;static HDC s_xd_dc;static DWORD s_xd_tid;
+static unsigned s_xd_ctx_lines,s_xd_ctx_supp,s_xd_endfail,s_xd_gpu_total,s_xd_gpu_last;
+static ULONGLONG s_xd_t0,s_xd_ctx_last,s_xd_sec_last;
+static const char *s_xd_img[2]={"none","none"};   /* per eye: acquired / waited / released */
+static unsigned s_xd_copyfail,s_xd_copyfail_last,s_xd_zero_pre,s_xd_zero_loop,s_xd_zero_last,s_xd_zero_pre_last,s_xd_zero_loop_last;
+static const char *s_xd_copywhy="none";static unsigned s_xd_copyerr;
+static int xd_on(void) {
+    if(s_xd_on<0){const char *e=getenv("FM573_XR_DIAG");s_xd_on=(e&&e[0]=='1');s_xd_t0=GetTickCount64();}
+    return s_xd_on;
+}
+static unsigned long xd_ms(void){return (unsigned long)(GetTickCount64()-s_xd_t0);}
+/* Context restore (default ON on Windows; FM573_XR_CTX_RESTORE=0 turns it off): on the scene thread, after each XR call, make the recorded
+ * scene context current again if something else is (SteamVR was seen to switch it inside xrEndFrame, which made every later frame fail).
+ * FM573_XR_CTX_FAULT=<s>: test only (default off), once, that many seconds in, clear the context right before xrEndFrame. */
+static int s_cr_on=-1,s_cf_sec=-1;
+static unsigned s_cr_lines,s_cr_supp,s_cr_fixed,s_cr_fail;
+static ULONGLONG s_cr_last,s_cf_t0;static int s_cf_done;
+static int cr_on(void){
+    if(s_cr_on<0){const char *e=getenv("FM573_XR_CTX_RESTORE");s_cr_on=!(e&&e[0]=='0');}
+    return s_cr_on;
+}
+static int cf_sec(void){
+    if(s_cf_sec<0){const char *e=getenv("FM573_XR_CTX_FAULT");s_cf_sec=(e&&e[0])?atoi(e):0;if(s_cf_sec<0)s_cf_sec=0;}
+    return s_cf_sec;
+}
+/* Called on the scene thread right before xrEndFrame. */
+static void cf_fault(void) {
+    if(s_cf_done||!cf_sec()||!s_xd_rc||GetCurrentThreadId()!=s_xd_tid)return;
+    ULONGLONG now=GetTickCount64();
+    if(!s_cf_t0){s_cf_t0=now;return;}   /* "session start" = first frame submitted from the scene thread */
+    if(now-s_cf_t0<(ULONGLONG)cf_sec()*1000u)return;
+    s_cf_done=1;
+    BOOL ok=wglMakeCurrent(NULL,NULL);
+    fprintf(stdout,"psxrecomp: XRDIAG induced fault: context cleared (wglMakeCurrent(NULL,NULL) %s) t=%lums\n",ok?"ok":"failed",(unsigned long)(now-s_xd_t0));fflush(stdout);
+}
+static void cr_restore(const char *after,HGLRC cur) {
+    ULONGLONG now=GetTickCount64();
+    BOOL ok=wglMakeCurrent(s_xd_dc,s_xd_rc);
+    DWORD err=ok?0:GetLastError();
+    if(ok)s_cr_fixed++;else s_cr_fail++;
+    int print=0;
+    if(s_cr_lines<20){s_cr_lines++;print=1;if(s_cr_lines==20)s_cr_last=now;}
+    else if(now-s_cr_last>=5000){print=1;s_cr_last=now;}
+    else s_cr_supp++;
+    if(print){
+        if(ok)fprintf(stdout,"psxrecomp: OpenXR context restored after %s (was %p)",after,(void*)cur);
+        else fprintf(stdout,"psxrecomp: OpenXR context restore FAILED after %s (was %p) GetLastError=%lu",after,(void*)cur,(unsigned long)err);
+        fprintf(stdout," [restored %u, failed %u, %u suppressed since last line]\n",s_cr_fixed,s_cr_fail,s_cr_supp);fflush(stdout);
+        s_cr_supp=0;
+    }
+}
+static void xd_ctx(const char *after) {
+    if(!s_xd_rc||GetCurrentThreadId()!=s_xd_tid)return;
+    if(!xd_on()&&!cr_on())return;
+    HGLRC rc=wglGetCurrentContext();HDC dc=wglGetCurrentDC();
+    if(rc==s_xd_rc&&dc==s_xd_dc)return;
+    ULONGLONG now=GetTickCount64();
+    if(xd_on()) {
+    if(s_xd_ctx_lines<20){
+        s_xd_ctx_lines++;
+        fprintf(stdout,"psxrecomp: XRDIAG context changed after %s: cur=%p want=%p (dc cur=%p want=%p) t=%lums\n",after,(void*)rc,(void*)s_xd_rc,(void*)dc,(void*)s_xd_dc,xd_ms());fflush(stdout);
+    } else if(now-s_xd_ctx_last>=5000){
+        fprintf(stdout,"psxrecomp: XRDIAG context changed after %s: cur=%p want=%p, %u more since last line t=%lums\n",after,(void*)rc,(void*)s_xd_rc,s_xd_ctx_supp,xd_ms());fflush(stdout);
+        s_xd_ctx_supp=0;s_xd_ctx_last=now;
+    } else s_xd_ctx_supp++;
+    if(s_xd_ctx_lines==20&&!s_xd_ctx_last)s_xd_ctx_last=now;
+    }
+    if(cr_on())cr_restore(after,rc);
+}
+static void xd_fail(const char *stage,XrResult r) {
+    if(!xd_on())return;
+    if(!strcmp(stage,"end_frame"))s_xd_endfail++;
+    GLenum ge=glGetError();
+    fprintf(stdout,"psxrecomp: XRDIAG %s failed (%d): glGetError=0x%04X cur ctx=%p dc=%p (want %p/%p, thread %s) frame=%llu image state L=%s R=%s t=%lums\n",
+            stage,(int)r,(unsigned)ge,(void*)wglGetCurrentContext(),(void*)wglGetCurrentDC(),(void*)s_xd_rc,(void*)s_xd_dc,
+            GetCurrentThreadId()==s_xd_tid?"scene":"other",(unsigned long long)s_stats.waits,s_xd_img[0],s_xd_img[1],xd_ms());fflush(stdout);
+}
+static void xd_second(void) {
+    if(!xd_on())return;
+    ULONGLONG now=GetTickCount64();
+    if(now-s_xd_sec_last<1000)return;
+    s_xd_sec_last=now;
+    fprintf(stdout,"psxrecomp: XRDIAG 1s: frames=%llu submitted=%llu end_frame_failures=%u timer_results_last_s=%u (total %u) ctx_ok=%s t=%lums\n",
+            (unsigned long long)s_stats.waits,(unsigned long long)s_stats.submitted,s_xd_endfail,s_xd_gpu_total-s_xd_gpu_last,s_xd_gpu_total,
+            (!s_xd_rc||GetCurrentThreadId()!=s_xd_tid)?"n/a":(wglGetCurrentContext()==s_xd_rc?"yes":"NO"),xd_ms());fflush(stdout);
+    s_xd_gpu_last=s_xd_gpu_total;
+    fprintf(stdout,"psxrecomp: XRDIAG 1s+: copy_failures=%u (total %u) zero_layer_frames=%u (not_complete_before_eyes=%u, failed_in_eye_loop=%u) last_copy_failure=\"%s\" glGetError=0x%04X restores=%u restore_failures=%u\n",
+            s_xd_copyfail-s_xd_copyfail_last,s_xd_copyfail,s_xd_zero_pre+s_xd_zero_loop-s_xd_zero_last,s_xd_zero_pre-s_xd_zero_pre_last,s_xd_zero_loop-s_xd_zero_loop_last,
+            s_xd_copywhy,s_xd_copyerr,s_cr_fixed,s_cr_fail);fflush(stdout);
+    s_xd_copyfail_last=s_xd_copyfail;s_xd_zero_last=s_xd_zero_pre+s_xd_zero_loop;s_xd_zero_pre_last=s_xd_zero_pre;s_xd_zero_loop_last=s_xd_zero_loop;
+}
+#define XD_CTX(s) xd_ctx(s)
+#define XD_IMG(e,s) (s_xd_img[e]=(s))
+#define XD_FAULT() cf_fault()
+#define XD_ZERO_PRE() (s_xd_zero_pre++)
+#define XD_ZERO_LOOP() (s_xd_zero_loop++)
+#define XD_COPYFAIL() (s_xd_copyfail++)
+#else
+#define XD_CTX(s) ((void)0)
+#define XD_IMG(e,s) ((void)0)
+#define XD_FAULT() ((void)0)
+#define XD_ZERO_PRE() ((void)0)
+#define XD_ZERO_LOOP() ((void)0)
+#define XD_COPYFAIL() ((void)0)
+#endif
 static int check(XrResult r,const char *stage) {
     s_stats.result=r;
     if(XR_FAILED(r)) {
+#if defined(_WIN32)
+        xd_fail(stage,r);
+#endif
         s_stats.stage=s_stats.last_failure=stage;s_stats.last_failure_result=r;s_stats.failures++;
 #if defined(__ANDROID__)
         fprintf(stdout,"psxrecomp: OpenXR %s failed (XrResult %d)\n",stage,(int)r);
@@ -638,6 +750,8 @@ static int initialize(void) {
     XrGraphicsBindingOpenGLWin32KHR binding={XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR};
     binding.hDC=wglGetCurrentDC();binding.hGLRC=wglGetCurrentContext();
     if(!binding.hDC || !binding.hGLRC){s_stats.stage="opengl_context";return 0;}
+    if(xd_on()){fprintf(stdout,"psxrecomp: XRDIAG session binding: hGLRC=%p hDC=%p, session created on thread %lu\n",
+        (void*)binding.hGLRC,(void*)binding.hDC,(unsigned long)GetCurrentThreadId());fflush(stdout);}
 #endif
     XrSessionCreateInfo sci={XR_TYPE_SESSION_CREATE_INFO};sci.next=&binding;sci.systemId=s_system;
     if(!check(xrCreateSession(s_instance,&sci,&s_session),"session"))return 0;
@@ -858,6 +972,21 @@ static int events(void) {
         XrResult r=xrPollEvent(s_instance,&event);
         if(r==XR_EVENT_UNAVAILABLE)break;
         if(!check(r,"events"))return 0;
+#if defined(_WIN32)
+        if(xd_on()) {   /* XRDIAG: every event, with a timestamp */
+            if(event.type==XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+                static const char *const names[]={"UNKNOWN","IDLE","READY","SYNCHRONIZED","VISIBLE","FOCUSED","STOPPING","LOSS_PENDING","EXITING"};
+                const XrEventDataSessionStateChanged *e=(const void*)&event;
+                fprintf(stdout,"psxrecomp: XRDIAG session state -> %s (%d) t=%lums\n",(int)e->state>=0&&(int)e->state<9?names[(int)e->state]:"?",(int)e->state,xd_ms());
+            } else if(event.type==XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+                const XrEventDataReferenceSpaceChangePending *e=(const void*)&event;
+                fprintf(stdout,"psxrecomp: XRDIAG reference space change pending: type=%d poseValid=%d changeTime=%lld t=%lums\n",
+                        (int)e->referenceSpaceType,(int)e->poseValid,(long long)e->changeTime,xd_ms());
+            } else
+                fprintf(stdout,"psxrecomp: XRDIAG event type %d t=%lums\n",(int)event.type,xd_ms());
+            fflush(stdout);
+        }
+#endif
 #if defined(__ANDROID__)
         if(event.type==XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
             const XrEventDataDisplayRefreshRateChangedFB *rc=(const void*)&event;
@@ -1309,7 +1438,11 @@ int psx_openxr_begin(int width,int height,double units) {
     s_pose_sample_ticks=0;
     uint64_t trace_t = gl_renderer_perf_ticks();
     XrFrameWaitInfo wait={XR_TYPE_FRAME_WAIT_INFO};XrFrameState fs={XR_TYPE_FRAME_STATE};
-    if(!check(xrWaitFrame(s_session,&wait,&fs),"wait_frame")){
+    int wf_ok=check(xrWaitFrame(s_session,&wait,&fs),"wait_frame");XD_CTX("xrWaitFrame");
+#if defined(_WIN32)
+    xd_second();
+#endif
+    if(!wf_ok){
         psx_frame_trace_add(PSX_TRACE_XR_WAIT_FRAME, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
         /* Session-level submission failure: the stereo cadence context is gone,
          * so drop any stale pair-time estimate rather than carrying it into the
@@ -1337,7 +1470,8 @@ int psx_openxr_begin(int width,int height,double units) {
                             fs.predictedDisplayPeriod>0?(uint32_t)(fs.predictedDisplayPeriod/1000):0u);
     trace_t = gl_renderer_perf_ticks();
     XrFrameBeginInfo begin={XR_TYPE_FRAME_BEGIN_INFO};
-    if(!check(xrBeginFrame(s_session,&begin),"begin_frame")){
+    int bf_ok=check(xrBeginFrame(s_session,&begin),"begin_frame");XD_CTX("xrBeginFrame");
+    if(!bf_ok){
         psx_frame_trace_add(PSX_TRACE_XR_BEGIN_FRAME, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
         psx_mod_stereo_reset_budget();
         (void)service_loss();psx_frame_trace_commit();return 0;}
@@ -1500,7 +1634,9 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
         uint32_t index=0;
         trace_t = gl_renderer_perf_ticks();
         XrSwapchainImageAcquireInfo ai={XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-        if(!check(xrAcquireSwapchainImage(s_chain[eye],&ai,&index),"acquire")){complete=0;break;}
+        int acq_ok=check(xrAcquireSwapchainImage(s_chain[eye],&ai,&index),"acquire");XD_CTX("xrAcquireSwapchainImage");
+        if(!acq_ok){complete=0;break;}
+        XD_IMG(eye,"acquired");
         psx_frame_trace_add(PSX_TRACE_XR_ACQUIRE, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
         XrSwapchainImageWaitInfo wi={XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};wi.timeout=1000000000;
         trace_t = gl_renderer_perf_ticks();
@@ -1510,11 +1646,15 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
          * code is a success code and must not be mistaken for it. */
         if(wr==XR_TIMEOUT_EXPIRED){wi.timeout=2000000000;wr=xrWaitSwapchainImage(s_chain[eye],&wi);}
         psx_frame_trace_add(PSX_TRACE_XR_WAIT_IMAGE, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
-        int writable=check(wr,"wait_image") && wr==XR_SUCCESS;
+        int writable=check(wr,"wait_image") && wr==XR_SUCCESS;XD_CTX("xrWaitSwapchainImage");
+        if(writable)XD_IMG(eye,"waited");
         if(writable) {
             trace_t = gl_renderer_perf_ticks();
             if(index>=s_count[eye] || !copy(eye,s_images[eye][index].image,s_w[eye],s_h[eye])) {
-                s_stats.stage="copy_image";s_stats.failures++;complete=0;
+                s_stats.stage="copy_image";s_stats.failures++;complete=0;XD_COPYFAIL();
+#if defined(_WIN32)
+                if(index>=s_count[eye])psx_xrdiag_copy_why("swapchain index out of range",0);
+#endif
             }
             psx_frame_trace_add(PSX_TRACE_XR_COPY, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -1531,6 +1671,8 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
             trace_t = gl_renderer_perf_ticks();
             XrSwapchainImageReleaseInfo ri={XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             if(!check(xrReleaseSwapchainImage(s_chain[eye],&ri),"release"))complete=0;
+            else XD_IMG(eye,"released");
+            XD_CTX("xrReleaseSwapchainImage");
 #if defined(__linux__) && !defined(__ANDROID__)
             if(sw_rf)psx_gl_xr_flush();
 #endif
@@ -1544,7 +1686,7 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
              * leaves this swapchain unusable for the next acquire, so rebuild the
              * whole stack rather than fail every later frame. */
             XrSwapchainImageReleaseInfo ri={XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            (void)xrReleaseSwapchainImage(s_chain[eye],&ri);
+            (void)xrReleaseSwapchainImage(s_chain[eye],&ri);XD_IMG(eye,"released (never writable)");
             if(wr==XR_TIMEOUT_EXPIRED){s_stats.stage=s_stats.last_failure="wait_image_timeout";s_stats.failures++;}
             if(!s_reset_pending){s_reset_pending=1;s_reset_stage="swapchain_wait_failed";}
             complete=0;
@@ -1566,7 +1708,9 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
     end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     end.layerCount=complete?1:0;end.layers=complete?layers:NULL;
     trace_t = gl_renderer_perf_ticks();
-    int ok=check(xrEndFrame(s_session,&end),"end_frame");s_stats.frame_open=0;
+    if(!complete){if(keep&&copy&&s_stats.tracking)XD_ZERO_LOOP();else XD_ZERO_PRE();}
+    XD_FAULT();
+    int ok=check(xrEndFrame(s_session,&end),"end_frame");s_stats.frame_open=0;XD_CTX("xrEndFrame");
     psx_frame_trace_add(PSX_TRACE_XR_END_FRAME, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
     if(s_pose_sample_ticks)
         psx_frame_trace_add(PSX_TRACE_POSE_AGE,
@@ -1684,4 +1828,34 @@ int psx_openxr_surface(const PSXModOpenXRSurface *v) {
 int psx_openxr_surface_get(uint32_t id,PSXModOpenXRSurface *out) {
     if(!out || id>=2 || !(s_surface_mask&(1u<<id)) || !s_stats.frame_open || s_quad_distance>0)return 0;
     *out=s_surfaces[id];return 1;
+}
+
+/* FM573_XR_DIAG helpers (Windows only; empty elsewhere). */
+void psx_xrdiag_scene_thread_start(void) {
+#if defined(_WIN32) && defined(PSX_OPENXR)
+    s_xd_rc=wglGetCurrentContext();s_xd_dc=wglGetCurrentDC();s_xd_tid=GetCurrentThreadId();
+    fprintf(stdout,"psxrecomp: OpenXR context restore %s%s\n",cr_on()?"ON (FM573_XR_CTX_RESTORE=0 turns it off)":"OFF (switched off by FM573_XR_CTX_RESTORE=0)",cf_sec()?" (induced fault test on)":"");fflush(stdout);
+    if(xd_on()){fprintf(stdout,"psxrecomp: XRDIAG scene thread %lu context=%p dc=%p (restore=%s, induced fault=%ds)\n",(unsigned long)s_xd_tid,(void*)s_xd_rc,(void*)s_xd_dc,cr_on()?"on":"off",cf_sec());fflush(stdout);}
+#endif
+}
+/* Why the scene copy (gpu_gl_renderer.c openxr_copy_scene) returned 0; shown in the 1 s line. glerr is read in the scene thread's own context. */
+void psx_xrdiag_copy_why(const char *why,unsigned glerr) {
+#if defined(_WIN32) && defined(PSX_OPENXR)
+    if(!xd_on())return;
+    s_xd_copywhy=why;s_xd_copyerr=glerr;
+#else
+    (void)why;(void)glerr;
+#endif
+}
+int psx_xrdiag_enabled(void) {
+#if defined(_WIN32) && defined(PSX_OPENXR)
+    return xd_on();
+#else
+    return 0;
+#endif
+}
+void psx_xrdiag_gpu_note(void) {
+#if defined(_WIN32) && defined(PSX_OPENXR)
+    s_xd_gpu_total++;
+#endif
 }

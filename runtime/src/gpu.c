@@ -58,6 +58,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "gpu_timeline.h"
 
 /* Packet identity of a primitive/OT address: main RAM through the live
@@ -7880,6 +7881,60 @@ static uint32_t sl_last_disp = 0xFFFFFFFFu;
 static int sl_flip_age = 1000;      /* vblanks since the game last flipped */
 static uint32_t sl_base_key = 0xFFFFFFFFu;   /* the frame's first draw-order key */
 
+/* Diagnostic (FM573_POP_DIAG=1): once a second, what the sprite layers did.
+ * Off: one cached int test per draw, no output. */
+static int sl_diag = -1;
+static int sl_diag_init(void) { const char *e = getenv("FM573_POP_DIAG"); return (e && e[0] == '1' && !e[1]) ? 1 : 0; }
+#define SL_DIAG() (sl_diag < 0 ? (sl_diag = sl_diag_init()) : sl_diag)
+typedef struct { int px, py, cx, cy, u, v, w, h; } SlDiagSeen;
+static struct {
+    uint32_t draws_tex, hidden, captured, drops, hits[SL_MAX_RULES];
+    uint32_t pal_n[2], pal_m[2];
+    int nseen[2];
+    SlDiagSeen seen[2][4];
+    uint32_t epoch;
+    int detail;          /* seconds of full detail left after a rules change */
+    long long last_sec;
+} sl_dg;
+
+static void sl_diag_print_rules(const char *tag) {
+    printf("POPDIAG %s: n=%d epoch=%u\n", tag, sl_nrules, sl_dg.epoch);
+    for (int k = 0; k < sl_nrules; k++) {
+        const PSXModSpriteRule *r = &sl_rules[k];
+        printf("POPDIAG   rule %d: page=(%d,%d) uv=(%d,%d)-(%d,%d) clut=(%d,%d) layer=%d hide=%d ot=%d..%d ymax=%d keep_base=%d\n",
+               k, r->page_x == PSX_MOD_SPRITE_ANY_PAGE ? -1 : (int)r->page_x, (int)r->page_y, r->u0, r->v0, r->u1, r->v1,
+               r->clut_x, r->clut_y, r->layer, r->hide, r->ot0, r->ot1, r->y_max, r->keep_base);
+    }
+    fflush(stdout);
+}
+
+static void sl_diag_second(void) {
+    long long now = (long long)time(NULL);
+    if (sl_dg.last_sec == 0) { sl_dg.last_sec = now; return; }
+    if (now == sl_dg.last_sec) return;
+    sl_dg.last_sec = now;
+    int full = sl_dg.detail > 0;
+    printf("POPDIAG 1s: nrules=%d epoch=%u draws_tex=%u hidden=%u captured=%u budget_drops=%u sl_used=%u rule_hits=[",
+           sl_nrules, sl_dg.epoch, sl_dg.draws_tex, sl_dg.hidden, sl_dg.captured, sl_dg.drops, (unsigned)sl_pub_used);
+    for (int k = 0; k < sl_nrules; k++) printf("%s%u", k ? "," : "", sl_dg.hits[k]);
+    printf("] GOODpal(480,235)=%u/%u COMBOpal(448,239)=%u/%u (count/matched)\n",
+           sl_dg.pal_n[0], sl_dg.pal_m[0], sl_dg.pal_n[1], sl_dg.pal_m[1]);
+    for (int p = 0; p < 2; p++) {
+        if (!sl_dg.nseen[p]) continue;
+        printf("POPDIAG   %s seen:", p ? "COMBO" : "GOOD");
+        for (int i = 0; i < sl_dg.nseen[p]; i++) {
+            const SlDiagSeen *s = &sl_dg.seen[p][i];
+            printf(" [page(%d,%d) clut(%d,%d) uv(%d,%d) %dx%d]", s->px, s->py, s->cx, s->cy, s->u, s->v, s->w, s->h);
+        }
+        printf("\n");
+    }
+    if (full) { sl_diag_print_rules("rules (detail)"); sl_dg.detail--; }
+    fflush(stdout);
+    uint32_t ep = sl_dg.epoch; int det = sl_dg.detail; long long ls = sl_dg.last_sec;
+    memset(&sl_dg, 0, sizeof sl_dg);
+    sl_dg.epoch = ep; sl_dg.detail = det; sl_dg.last_sec = ls;
+}
+
 static void sl_lock(void) {
     while (__atomic_exchange_n(&sl_lock_flag, 1, __ATOMIC_ACQUIRE)) { }
 }
@@ -7955,6 +8010,12 @@ static void sl_vblank(void) {
         sl_nrules = sl_nrules_next;
         sl_rules_pending = 0;
         sl_unlock();
+        if (SL_DIAG()) {
+            sl_dg.epoch++;
+            sl_dg.detail = 3;
+            printf("POPDIAG rules taken: n=%d\n", sl_nrules);
+            sl_diag_print_rules("rules taken");
+        }
         if (!sl_nrules) {   /* rules cleared: the list empties too */
             sl_lock(); sl_npub = 0; sl_pub_used = 0; sl_seq++; sl_unlock();
             sl_ncur = 0; sl_used = 0; sl_draws = 0; sl_list_no = 0; sl_base_key = 0xFFFFFFFFu;
@@ -7962,6 +8023,7 @@ static void sl_vblank(void) {
     }
     if (sl_flip_age < 1000) sl_flip_age++;
     if (sl_flip_age > 8) sl_publish();
+    if (SL_DIAG()) sl_diag_second();
 }
 
 /* Texels u0..u0+w-1, v0..v0+h-1 of a texture page into RGBA. */
@@ -8075,6 +8137,21 @@ static int sl_draw(uint8_t op) {
         if (r->y_max >= 0 && ymax > r->y_max) continue;
         rule = r; break;
     }
+    if (SL_DIAG()) {
+        if (tex) {
+            sl_dg.draws_tex++;
+            const int p = (clut_x == 480 && clut_y == 235) ? 0 : (clut_x == 448 && clut_y == 239) ? 1 : -1;
+            if (p >= 0) {
+                sl_dg.pal_n[p]++;
+                if (rule) sl_dg.pal_m[p]++;
+                const SlDiagSeen s = { page_x, page_y, clut_x, clut_y, umin, vmin, umax - umin + 1, vmax - vmin + 1 };
+                int i = 0;
+                for (; i < sl_dg.nseen[p]; i++) if (!memcmp(&sl_dg.seen[p][i], &s, sizeof s)) break;
+                if (i == sl_dg.nseen[p] && i < 4) { sl_dg.seen[p][i] = s; sl_dg.nseen[p]++; }
+            }
+        }
+        if (rule) sl_dg.hits[rule - sl_rules]++;
+    }
     if (!rule) return 0;
     int w = tex ? umax - umin + 1 : 0, h = tex ? vmax - vmin + 1 : 0;
     if (w > PSX_MOD_SPRITE_MAX_W) w = PSX_MOD_SPRITE_MAX_W;
@@ -8087,7 +8164,10 @@ static int sl_draw(uint8_t op) {
         pool = sl_pool[sl_fill];
     }
     if (!pool || sl_ncur >= SL_MAX_SPRITES || sl_used + (uint32_t)(w * h) > PSX_MOD_SPRITE_POOL)
+    {
+        if (SL_DIAG()) sl_dg.drops++;
         return 0;   /* no room: it stays in the picture */
+    }
     PSXModSprite *o = &sl_list[sl_fill][sl_ncur];
     o->layer = rule->layer;
     o->semi = (uint8_t)((b[0] >> 25) & 1);
@@ -8110,6 +8190,7 @@ static int sl_draw(uint8_t op) {
         sl_used += (uint32_t)(w * h);
     }
     sl_ncur++;
+    if (SL_DIAG()) { sl_dg.captured++; if (rule->hide) sl_dg.hidden++; }
     return rule->hide ? 1 : 0;
 }
 

@@ -74,6 +74,11 @@ int psx_openxr_interp_gate(uint32_t compiled,uint32_t enabled,uint32_t initializ
 int psx_openxr_session_active(void); /* gate applied to the live state */
 void psx_openxr_shutdown(void);
 void psx_openxr_recenter(void);
+/* FM573_XR_DIAG=1 diagnostics (Windows only; no-ops otherwise or when the switch is off). */
+void psx_xrdiag_scene_thread_start(void);
+void psx_xrdiag_gpu_note(void);
+int psx_xrdiag_enabled(void);
+void psx_xrdiag_copy_why(const char *why,unsigned glerr);   /* why the scene copy failed (FM573_XR_DIAG=1) */
 void psx_openxr_stats(PSXOpenXRStats *out);
 int psx_openxr_input(PSXModOpenXRInput *out);
 void psx_openxr_input_snapshot(PSXModOpenXRInput *out);

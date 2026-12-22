@@ -9118,12 +9118,17 @@ __attribute__((visibility("hidden"))) int psx_gl_xr_fence_wait(uint64_t timeout_
  * eye's swapchain image with a private depth buffer, then restore the GL state
  * the native renderer relies on. */
 static int openxr_copy_scene(uint32_t eye,uint32_t texture,int w,int h) {
-    if(!s_scene_draw)return 0;
+#if defined(_WIN32)
+#define XRD_WHY(w) do{if(psx_xrdiag_enabled())psx_xrdiag_copy_why((w),(unsigned)glGetError());}while(0)   /* FM573_XR_DIAG=1 only: records why the copy failed */
+#else
+#define XRD_WHY(w) ((void)0)
+#endif
+    if(!s_scene_draw){XRD_WHY("no scene draw callback");return 0;}
     PSXModOpenXRSceneEye e;memset(&e,0,sizeof e);
     e.struct_size=sizeof e;e.eye=eye;e.width=(uint32_t)w;e.height=(uint32_t)h;
     if(!psx_openxr_eye_scene(eye,s_scene_near,s_scene_far,e.view,e.projection,
                              e.eye_position_m,e.eye_orientation_xyzw,&e.origin_valid,
-                             e.origin_position_m,e.origin_orientation_xyzw,&e.predicted_time))return 0;
+                             e.origin_position_m,e.origin_orientation_xyzw,&e.predicted_time)){XRD_WHY("psx_openxr_eye_scene (no located views)");return 0;}
     PSXOpenXRStats xr;psx_openxr_stats(&xr);
     e.linear_target=xr.swapchain_format!=PSX_XR_SRGB8_ALPHA8;
     if(s_xr_scene_slot>=0) {
@@ -9165,6 +9170,7 @@ static int openxr_copy_scene(uint32_t eye,uint32_t texture,int w,int h) {
     p_glFramebufferTexture2D(PSXGL_DRAW_FRAMEBUFFER,PSXGL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,texture,0);
     p_glFramebufferRenderbuffer(PSXGL_DRAW_FRAMEBUFFER,PSXGL_DEPTH_STENCIL_ATTACHMENT,PSXGL_RENDERBUFFER,s_xr_scene_depth);
     ok=p_glCheckFramebufferStatus(PSXGL_DRAW_FRAMEBUFFER)==PSXGL_FRAMEBUFFER_COMPLETE;
+    if(!ok)XRD_WHY("scene framebuffer incomplete");
     if(ok) {
         e.framebuffer=s_xr_scene_fbo;
         glDisable(GL_SCISSOR_TEST);glDisable(0x8DB9);
@@ -9183,6 +9189,7 @@ static int openxr_copy_scene(uint32_t eye,uint32_t texture,int w,int h) {
         glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);glDepthMask(GL_TRUE);
         (void)pass_gl_errors();
         ok=s_scene_draw(&e,s_scene_user)==1;
+        if(!ok)XRD_WHY("scene draw callback returned not 1");
 #if defined(__ANDROID__)
         {   /* Tiled GPU: the depth is not needed after the eye is drawn, so
              * do not write it out to memory (1680x1760 x 4 bytes per eye). */
@@ -9198,7 +9205,14 @@ static int openxr_copy_scene(uint32_t eye,uint32_t texture,int w,int h) {
         }
 #endif
         glFlush();
-        ok=ok && pass_gl_errors()==0;
+        {   uint32_t ge=pass_gl_errors();
+            if(ok && ge){
+#if defined(_WIN32)
+                psx_xrdiag_copy_why("GL error after scene draw",ge);
+#endif
+            }
+            ok=ok && ge==0;
+        }
     }
     p_glFramebufferTexture2D(PSXGL_DRAW_FRAMEBUFFER,PSXGL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,0,0);
     /* Restore. */
@@ -9248,6 +9262,9 @@ static int SDLCALL openxr_scene_thread(void *unused) {
     }
 #else
     if(SDL_GL_MakeCurrent(s_win,s_xr_scene_ctx)!=0)return 0;
+#if defined(_WIN32)
+    psx_xrdiag_scene_thread_start();   /* context capture + restore (Windows) */
+#endif
 #endif
     double hitch_ms=22.0;
     {const char *e=getenv("PSX_XR_HITCH_MS");if(e&&*e)hitch_ms=atof(e);}
